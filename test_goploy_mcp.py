@@ -298,142 +298,413 @@ class TestState(unittest.TestCase):
         self.assertEqual(st, {"token": "", "namespaces": []})
 
 
-# ---------------- resolve_server ----------------
+# ---------------- pick_*（分组/服务器/项目解析） ----------------
 
-class TestResolveServer(unittest.TestCase):
+class TestPickNamespace(unittest.TestCase):
+    def _run(self, nss, ns_arg=None):
+        with mock.patch.object(g, "get_namespaces", return_value=nss):
+            return g.pick_namespace(ns_arg)
+
+    def test_unique_autopick(self):
+        self.assertEqual(self._run([{"namespaceId": 7, "namespaceName": "A"}]), 7)
+
+    def test_multiple_returns_none(self):
+        """回归：多分组未指定不再抛异常，返回 None 由工具层返回 needSelect"""
+        self.assertIsNone(self._run([{"namespaceId": 7}, {"namespaceId": 9}]))
+
+    def test_explicit_validated(self):
+        self.assertEqual(self._run([{"namespaceId": 7}, {"namespaceId": 9}], 9), 9)
+        with self.assertRaises(g.GoployError) as cm:
+            self._run([{"namespaceId": 7}], 42)
+        self.assertIn("不在可用分组", str(cm.exception))
+
+
+class TestPickServer(unittest.TestCase):
     def test_explicit_server_skips_api(self):
-        with mock.patch.object(g, "resolve_namespace", return_value=(7, [])), \
-                mock.patch.object(g, "api_call") as api:
-            self.assertEqual(g.resolve_server(7, 3), (7, 3))
+        with mock.patch.object(g, "api_call") as api:
+            self.assertEqual(g.pick_server(7, 3), (3, []))
         api.assert_not_called()
 
     def test_unique_server_autopick(self):
         data = {"list": [{"id": 9, "name": "s1", "ip": "1.2.3.4"}]}
-        with mock.patch.object(g, "resolve_namespace", return_value=(7, [])), \
-                mock.patch.object(g, "api_call", return_value=data):
-            self.assertEqual(g.resolve_server(7, None), (7, 9))
+        with mock.patch.object(g, "api_call", return_value=data):
+            self.assertEqual(g.pick_server(7, None), (9, []))
 
-    def test_multiple_servers_require_id(self):
+    def test_multiple_servers_return_candidates(self):
+        """回归：多台服务器未指定不再抛异常，返回候选列表"""
         data = {"list": [{"id": 9, "name": "s1", "ip": "1.1.1.1"},
                          {"id": 10, "name": "s2", "ip": "2.2.2.2"}]}
-        with mock.patch.object(g, "resolve_namespace", return_value=(7, [])), \
-                mock.patch.object(g, "api_call", return_value=data):
+        with mock.patch.object(g, "api_call", return_value=data):
+            sid, cands = g.pick_server(7, None)
+        self.assertIsNone(sid)
+        self.assertEqual([c["id"] for c in cands], [9, 10])
+
+    def test_server_name_unique_match_case_insensitive(self):
+        data = {"list": [{"id": 9, "name": "Web-01", "ip": "1.1.1.1"},
+                         {"id": 10, "name": "db", "ip": "2.2.2.2"}]}
+        with mock.patch.object(g, "api_call", return_value=data):
+            self.assertEqual(g.pick_server(7, None, "web-01"), (9, []))
+
+    def test_server_name_ambiguous_returns_candidates(self):
+        data = {"list": [{"id": 9, "name": "web", "ip": "1.1.1.1"},
+                         {"id": 10, "name": "WEB", "ip": "2.2.2.2"}]}
+        with mock.patch.object(g, "api_call", return_value=data):
+            sid, cands = g.pick_server(7, None, "web")
+        self.assertIsNone(sid)
+        self.assertEqual(len(cands), 2)
+
+    def test_server_name_no_match_raises(self):
+        data = {"list": [{"id": 9, "name": "web"}]}
+        with mock.patch.object(g, "api_call", return_value=data):
             with self.assertRaises(g.GoployError) as cm:
-                g.resolve_server(7, None)
-        self.assertIn("请指定 server_id", str(cm.exception))
+                g.pick_server(7, None, "nope")
+        self.assertIn("无匹配", str(cm.exception))
+
+
+class TestPickProject(unittest.TestCase):
+    PROJECTS = {"list": [
+        {"id": 103, "name": "user", "branch": "master", "deployState": 2, "lastPublishToken": "t1"},
+        {"id": 106, "name": "game", "branch": "master", "deployState": 0, "lastPublishToken": ""},
+        {"id": 109, "name": "activity", "branch": "beta", "deployState": 1, "lastPublishToken": "t3"},
+        {"id": 112, "name": "gama-admin", "branch": "master", "deployState": 2, "lastPublishToken": "t4"},
+        {"id": 113, "name": "gama-admin", "branch": "beta", "deployState": 0, "lastPublishToken": ""},
+    ]}
+
+    def _run(self, pid=None, name=""):
+        with mock.patch.object(g, "api_call", return_value=self.PROJECTS):
+            return g.pick_project(11, pid, name)
+
+    def test_by_id(self):
+        p, c = self._run(pid=106)
+        self.assertEqual(p["id"], 106)
+        self.assertEqual(c, [])
+
+    def test_by_id_not_found_raises_with_candidates(self):
+        with self.assertRaises(g.GoployError) as cm:
+            self._run(pid=999)
+        self.assertIn("不存在", str(cm.exception))
+        self.assertIn("game", str(cm.exception))  # 错误消息附可用项目
+
+    def test_by_name_unique_case_insensitive(self):
+        p, c = self._run(name="GAME")
+        self.assertEqual(p["id"], 106)
+        self.assertEqual(c, [])
+
+    def test_by_name_ambiguous_returns_candidates(self):
+        p, c = self._run(name="gama-admin")
+        self.assertIsNone(p)
+        self.assertEqual([x["id"] for x in c], [112, 113])
+
+    def test_by_name_no_match_raises(self):
+        with self.assertRaises(g.GoployError) as cm:
+            self._run(name="nope")
+        self.assertIn("无匹配", str(cm.exception))
 
 
 # ---------------- deploy tools ----------------
 
-class TestDeployTools(unittest.TestCase):
-    def test_deploy_list_brief_and_state_desc(self):
-        data = {"list": [{"id": 106, "name": "svc", "repoType": "git", "branch": "master",
-                          "deployState": 2, "lastPublishToken": "tk",
-                          "script": {"afterDeploy": {"content": "secret"}}}]}
-        with mock.patch.object(g, "resolve_namespace", return_value=(11, [])), \
-                mock.patch.object(g, "api_call", return_value=data) as api:
+PROJECTS = {"list": [
+    {"id": 103, "name": "user", "repoType": "git", "branch": "beta", "deployState": 1,
+     "lastPublishToken": "t-user", "updateTime": "2026-09-29 18:36:01", "publisherName": "ops",
+     "script": {"afterDeploy": {"content": "secret"}}},
+    {"id": 106, "name": "game", "repoType": "git", "branch": "master", "deployState": 2,
+     "lastPublishToken": "t-game", "updateTime": "2026-10-16 12:00:00", "publisherName": "ops"},
+]}
+
+
+class TestDeployList(unittest.TestCase):
+    def test_structured_output_and_state_desc(self):
+        with mock.patch.object(g, "pick_namespace", return_value=11), \
+                mock.patch.object(g, "api_call", return_value=PROJECTS) as api:
             out = g.deploy_list(None)
         api.assert_called_once_with("/deploy/getList", namespace_id=11)
-        parsed = json.loads(out)
-        self.assertEqual(parsed[0]["id"], 106)
-        self.assertEqual(parsed[0]["deployStateDesc"], "部署成功")
-        self.assertNotIn("script", parsed[0])  # 不泄露脚本内容
+        self.assertEqual(out["count"], 2)
+        self.assertEqual(out["namespaceId"], 11)
+        self.assertEqual(out["projects"][0]["id"], 103)
+        self.assertEqual(out["projects"][0]["deployStateDesc"], "部署中")
+        self.assertNotIn("script", out["projects"][0])  # 不泄露脚本内容
 
-    def test_deploy_publish_body_and_token(self):
+    def test_name_substring_filter(self):
+        with mock.patch.object(g, "pick_namespace", return_value=11), \
+                mock.patch.object(g, "api_call", return_value=PROJECTS):
+            out = g.deploy_list(None, name="GAME")
+        self.assertEqual(out["count"], 1)
+        self.assertEqual(out["projects"][0]["name"], "game")
+        self.assertEqual(out["filter"], "GAME")
+
+    def test_multi_namespace_need_select(self):
+        """回归：多分组首调不再走 error 通道，正常返回结构化候选"""
+        nss = [{"namespaceId": 15, "namespaceName": "prod"}, {"namespaceId": 11, "namespaceName": "dev"}]
+        with mock.patch.object(g, "pick_namespace", return_value=None), \
+                mock.patch.object(g, "get_namespaces", return_value=nss), \
+                mock.patch.object(g, "api_call") as api:
+            out = g.deploy_list(None)
+        api.assert_not_called()
+        self.assertTrue(out["needSelect"])
+        self.assertEqual(out["type"], "namespace")
+        self.assertEqual(out["namespaces"], nss)
+        self.assertIn("namespace_id", out["hint"])
+
+
+@contextlib.contextmanager
+def _ns11(api=None):
+    """部署类工具的公共 mock 环境：pick_namespace 固定解析为 11，可选 api_call side_effect"""
+    with contextlib.ExitStack() as stack:
+        stack.enter_context(mock.patch.object(g, "pick_namespace", return_value=11))
+        if api is not None:
+            stack.enter_context(mock.patch.object(g, "api_call", side_effect=api))
+        yield
+
+
+class TestDeployPublish(unittest.TestCase):
+    def test_confirm_gate_blocks_publish(self):
+        """回归：不带 confirm=true 只返回摘要，绝不触发 /deploy/publish"""
+        def fake_api(path, method="GET", body=None, namespace_id=None):
+            assert path == "/deploy/getList"
+            return PROJECTS
+
+        with mock.patch.object(g, "pick_namespace", return_value=11), \
+                mock.patch.object(g, "api_call", side_effect=fake_api) as api:
+            out = g.deploy_publish(106)
+        paths = [c.args[0] for c in api.call_args_list]
+        self.assertEqual(paths, ["/deploy/getList"])  # 只查了列表，没发 publish
+        self.assertTrue(out["confirmRequired"])
+        self.assertEqual(out["project"]["name"], "game")
+        self.assertEqual(out["publishParams"]["projectId"], 106)
+        self.assertIn("confirm=true", out["hint"])
+
+    def test_missing_both_id_and_name_raises(self):
+        with mock.patch.object(g, "pick_namespace", return_value=11):
+            with self.assertRaises(g.GoployError) as cm:
+                g.deploy_publish(None, "")
+        self.assertIn("其一", str(cm.exception))
+
+    def test_confirmed_body_and_token(self):
         captured = {}
 
         def fake_api(path, method="GET", body=None, namespace_id=None):
+            if path == "/deploy/getList":
+                return PROJECTS
             captured.update(path=path, method=method, body=body, ns=namespace_id)
             return {"token": "tok-1"}
 
-        with mock.patch.object(g, "resolve_namespace", return_value=(11, [])), \
-                mock.patch.object(g, "api_call", side_effect=fake_api):
-            out = g.deploy_publish(106, commit="abc123", branch="dev", server_ids=[3, 5])
+        with _ns11(fake_api):
+            out = g.deploy_publish(106, confirm=True, commit="abc123", branch="dev", server_ids=[3, 5])
         self.assertEqual(captured, {"path": "/deploy/publish", "method": "POST",
                                     "body": {"projectId": 106, "commit": "abc123",
                                              "branch": "dev", "serverIds": [3, 5]},
                                     "ns": 11})
-        self.assertIn("tok-1", out)
+        self.assertEqual(out["token"], "tok-1")
+        self.assertEqual(out["tokenSource"], "publish")
+        self.assertEqual(out["project"]["name"], "game")
 
-    def test_deploy_publish_minimal_body(self):
+    def test_confirmed_minimal_body(self):
         captured = {}
 
         def fake_api(path, method="GET", body=None, namespace_id=None):
+            if path == "/deploy/getList":
+                return PROJECTS
             captured.update(body=body)
             return {"token": "t"}
 
-        with mock.patch.object(g, "resolve_namespace", return_value=(11, [])), \
-                mock.patch.object(g, "api_call", side_effect=fake_api):
-            g.deploy_publish(106)
+        with _ns11(fake_api):
+            g.deploy_publish(106, confirm=True)
         self.assertEqual(captured["body"], {"projectId": 106, "commit": "", "branch": ""})
 
-    def test_deploy_progress_path_and_state_desc(self):
+    def test_publish_by_name_resolves_id(self):
         captured = {}
 
         def fake_api(path, method="GET", body=None, namespace_id=None):
-            captured.update(path=path, ns=namespace_id)
+            if path == "/deploy/getList":
+                return PROJECTS
+            captured.update(body=body)
+            return {"token": "tok-name"}
+
+        with _ns11(fake_api):
+            out = g.deploy_publish(project_name="GAME", confirm=True)
+        self.assertEqual(captured["body"]["projectId"], 106)
+        self.assertEqual(out["token"], "tok-name")
+
+    def test_publish_by_name_ambiguous_returns_candidates(self):
+        dup = {"list": [{"id": 1, "name": "admin", "branch": "m", "deployState": 2},
+                        {"id": 2, "name": "admin", "branch": "b", "deployState": 0}]}
+
+        def fake_api(path, method="GET", body=None, namespace_id=None):
+            assert path == "/deploy/getList"
+            return dup
+
+        with _ns11(), mock.patch.object(g, "api_call", side_effect=fake_api) as api:
+            out = g.deploy_publish(project_name="admin", confirm=True)
+        self.assertEqual([c.args[0] for c in api.call_args_list], ["/deploy/getList"])
+        self.assertTrue(out["needSelect"])
+        self.assertEqual(out["type"], "project")
+        self.assertEqual([p["id"] for p in out["projects"]], [1, 2])
+
+    def test_publish_unknown_id_raises_before_publish(self):
+        """回归：confirm=true 也先校验 id 存在，防误发"""
+        def fake_api(path, method="GET", body=None, namespace_id=None):
+            assert path == "/deploy/getList"
+            return PROJECTS
+        with _ns11(), mock.patch.object(g, "api_call", side_effect=fake_api) as api:
+            with self.assertRaises(g.GoployError) as cm:
+                g.deploy_publish(999, confirm=True)
+        self.assertIn("不存在", str(cm.exception))
+        self.assertEqual([c.args[0] for c in api.call_args_list], ["/deploy/getList"])
+
+    def test_fallback_token_when_empty(self):
+        """回归：自建服务端 publish 不回 token 时，自动查 getList 兜底"""
+        phase = {"n": 0}
+
+        def fake_api(path, method="GET", body=None, namespace_id=None):
+            if path == "/deploy/getList":
+                phase["n"] += 1
+                if phase["n"] == 1:  # 闸门前置校验
+                    return PROJECTS
+                return {"list": [{"id": 103, "name": "user", "branch": "beta", "deployState": 1,
+                                  "lastPublishToken": "fb-tok", "updateTime": "2026-09-29 18:36:01"}]}
+            return {"token": ""}  # publish 响应空 token
+
+        with _ns11(fake_api):
+            out = g.deploy_publish(103, confirm=True)
+        self.assertEqual(out["token"], "fb-tok")
+        self.assertEqual(out["tokenSource"], "getList")
+        self.assertEqual(out["project"]["deployStateDesc"], "部署中")
+
+    def test_fallback_no_match_keeps_empty(self):
+        state = {"n": 0}
+
+        def counting(path, method="GET", body=None, namespace_id=None):
+            if path == "/deploy/publish":
+                return {"token": ""}
+            state["n"] += 1
+            return PROJECTS if state["n"] == 1 else {"list": []}  # 兜底那次列表为空
+
+        with _ns11(counting):
+            out = g.deploy_publish(106, confirm=True)
+        self.assertEqual(out["token"], "")
+        self.assertIn("deploy_list", out["hint"])  # hint 引导改用 deploy_list
+
+
+class TestDeployProgress(unittest.TestCase):
+    def _env(self):
+        return mock.patch.object(g, "pick_namespace", return_value=11), mock.patch.object(g, "api_call")
+
+    def test_normalizes_state_running(self):
+        def fake_api(path, method="GET", body=None, namespace_id=None):
+            assert "getPublishProgress" in path
             return {"state": 1, "stage": "Pull", "message": ""}
 
-        with mock.patch.object(g, "resolve_namespace", return_value=(11, [])), \
-                mock.patch.object(g, "api_call", side_effect=fake_api):
+        with _ns11(), mock.patch.object(g, "api_call", side_effect=fake_api) as api:
             out = g.deploy_progress("uuid-token-9")
-        self.assertEqual(captured["path"],
-                         "/deploy/getPublishProgress?lastPublishToken=uuid-token-9")
-        self.assertEqual(captured["ns"], 11)
-        parsed = json.loads(out)
-        self.assertEqual(parsed["stateDesc"], "进行中")
-        self.assertEqual(parsed["stage"], "Pull")
+        self.assertIn("lastPublishToken=uuid-token-9", api.call_args.args[0])
+        self.assertEqual(api.call_args.kwargs.get("namespace_id"), 11)
+        self.assertEqual(out["status"], "running")
+        self.assertEqual(out["stateDesc"], "进行中")
+        self.assertEqual(out["stage"], "Pull")
+        self.assertFalse(out["done"])
+        self.assertEqual(out["source"], "getPublishProgress")
 
-    def test_deploy_publish_fallback_token_when_empty(self):
-        """回归：自建服务端 publish 不回 token 时，自动查 getList 兜底"""
-        responses = [
-            {"token": ""},  # publish 响应空 token
-            {"list": [{"id": 103, "name": "user", "branch": "beta", "deployState": 1,
-                       "lastPublishToken": "fb-tok", "updateTime": "2026-09-29 18:36:01"}]},
-        ]
-        with mock.patch.object(g, "resolve_namespace", return_value=(11, [])), \
-                mock.patch.object(g, "api_call", side_effect=responses):
-            out = g.deploy_publish(103)
-        parsed = json.loads(out)
-        self.assertEqual(parsed["token"], "fb-tok")
-        self.assertEqual(parsed["tokenSource"], "getList")
-        self.assertEqual(parsed["deployStateDesc"], "部署中")
+    def test_normalizes_state_failed_done(self):
+        with _ns11(), mock.patch.object(g, "api_call", return_value={"state": 0, "message": "boom"}):
+            out = g.deploy_progress("tk")
+        self.assertEqual(out["status"], "failed")
+        self.assertTrue(out["done"])
 
-    def test_deploy_publish_fallback_no_match_keeps_empty(self):
-        responses = [{"token": ""}, {"list": []}]
-        with mock.patch.object(g, "resolve_namespace", return_value=(11, [])), \
-                mock.patch.object(g, "api_call", side_effect=responses):
-            out = g.deploy_publish(999)
-        parsed = json.loads(out)
-        self.assertEqual(parsed["token"], "")
-        self.assertIn("deploy_list", parsed["hint"])  # hint 引导改用 deploy_list
-
-    def test_deploy_progress_fallback_on_missing_route(self):
-        """回归：服务端缺 getPublishProgress 路由时，回退 getList 按令牌匹配"""
+    def test_fallback_normalizes_deploystate(self):
+        """回归：缺 getPublishProgress 路由时回退 getList，状态归一透明"""
         def fake_api(path, method="GET", body=None, namespace_id=None):
             if "getPublishProgress" in path:
                 raise g.GoployError("goploy 接口错误 code=1: No such method")
             return {"list": [{"id": 103, "name": "user", "deployState": 2,
                               "lastPublishToken": "tk-9", "updateTime": "t"}]}
 
-        with mock.patch.object(g, "resolve_namespace", return_value=(11, [])), \
-                mock.patch.object(g, "api_call", side_effect=fake_api):
+        with _ns11(), mock.patch.object(g, "api_call", side_effect=fake_api):
             out = g.deploy_progress("tk-9")
-        parsed = json.loads(out)
-        self.assertEqual(parsed["deployStateDesc"], "部署成功")
-        self.assertEqual(parsed["source"], "fallback:getList")
+        self.assertEqual(out["status"], "success")
+        self.assertTrue(out["done"])
+        self.assertEqual(out["deployStateDesc"], "部署成功")
+        self.assertEqual(out["source"], "fallback:getList")
 
-    def test_deploy_progress_fallback_no_match_reraises(self):
+    def test_fallback_undeployed_is_unknown_not_failed(self):
+        """deployState=0（未部署）归 unknown，不算 failed"""
+        def fake_api(path, method="GET", body=None, namespace_id=None):
+            if "getPublishProgress" in path:
+                raise g.GoployError("goploy 接口错误 code=1: No such method")
+            return {"list": [{"id": 1, "name": "x", "deployState": 0, "lastPublishToken": "tk"}]}
+
+        with _ns11(), mock.patch.object(g, "api_call", side_effect=fake_api):
+            out = g.deploy_progress("tk")
+        self.assertEqual(out["status"], "unknown")
+        self.assertFalse(out["done"])
+
+    def test_fallback_no_match_reraises(self):
         def fake_api(path, method="GET", body=None, namespace_id=None):
             if "getPublishProgress" in path:
                 raise g.GoployError("goploy 接口错误 code=1: No such method")
             return {"list": []}
 
-        with mock.patch.object(g, "resolve_namespace", return_value=(11, [])), \
-                mock.patch.object(g, "api_call", side_effect=fake_api):
+        with _ns11(), mock.patch.object(g, "api_call", side_effect=fake_api):
             with self.assertRaises(g.GoployError) as cm:
                 g.deploy_progress("nope")
         self.assertIn("No such method", str(cm.exception))
+
+    def test_wait_seconds_polls_until_terminal(self):
+        """回归：wait_seconds 服务端阻塞轮询，无 sleep 环境一次调用拿终态"""
+        import itertools
+        replies = [{"state": 1}, {"state": 1}, {"state": 2}]
+
+        with _ns11(), \
+                mock.patch.object(g, "api_call", side_effect=replies), \
+                mock.patch.object(g.time, "sleep") as sl, \
+                mock.patch.object(g.time, "monotonic", side_effect=itertools.count(0, 2)):
+            out = g.deploy_progress("tk", wait_seconds=60)
+        self.assertEqual(out["status"], "success")
+        self.assertTrue(out["done"])
+        self.assertEqual(out["waitedSeconds"], 6)
+        self.assertEqual(sl.call_count, 2)  # 三轮查询，中间两次等待
+        self.assertTrue(all(c.args == (g.PROGRESS_INTERVAL,) for c in sl.call_args_list))
+
+    def test_wait_seconds_timeout_returns_running(self):
+        import itertools
+        with _ns11(), \
+                mock.patch.object(g, "api_call", return_value={"state": 1}), \
+                mock.patch.object(g.time, "sleep") as sl, \
+                mock.patch.object(g.time, "monotonic", side_effect=itertools.count(0, 2)):
+            out = g.deploy_progress("tk", wait_seconds=3)
+        self.assertEqual(out["status"], "running")
+        self.assertFalse(out["done"])
+        self.assertEqual(out["waitedSeconds"], 4)
+        self.assertEqual(sl.call_count, 1)  # t=2 未到超时等一轮，t=4 达超时返回
+
+
+class TestExecTool(unittest.TestCase):
+    def test_structured_output_and_server_name(self):
+        data = {"list": [{"id": 9, "name": "web-1"}, {"id": 10, "name": "db"}]}
+        with mock.patch.object(g, "pick_namespace", return_value=11), \
+                mock.patch.object(g, "api_call", return_value=data), \
+                mock.patch.object(g, "ws_exec", return_value="LINE1\nLINE2") as we:
+            out = g.exec("uptime", server_name="DB")
+        we.assert_called_once_with("uptime", 10, 11, 8)
+        self.assertEqual(out, {"serverId": 10, "output": "LINE1\nLINE2"})
+
+    def test_multi_server_need_select(self):
+        data = {"list": [{"id": 9, "name": "a"}, {"id": 10, "name": "b"}]}
+        with mock.patch.object(g, "pick_namespace", return_value=11), \
+                mock.patch.object(g, "api_call", return_value=data), \
+                mock.patch.object(g, "ws_exec") as we:
+            out = g.exec("uptime")
+        we.assert_not_called()
+        self.assertTrue(out["needSelect"])
+        self.assertEqual(out["type"], "server")
+        self.assertEqual(len(out["servers"]), 2)
+
+    def test_timeout_clamped(self):
+        data = {"list": [{"id": 9, "name": "only"}]}
+        with mock.patch.object(g, "pick_namespace", return_value=11), \
+                mock.patch.object(g, "api_call", return_value=data), \
+                mock.patch.object(g, "ws_exec", return_value="ok") as we:
+            g.exec("sleep 999", timeout_s=9999)
+        self.assertEqual(we.call_args.args[3], 120)
 
 
 # ---------------- ws_exec ----------------

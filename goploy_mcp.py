@@ -7,11 +7,15 @@
 封装 goploy 的用户/分组/服务器/部署查询与远程命令执行：
   - user_info        当前登录用户信息
   - namespaces       分组(namespace)列表
-  - servers          分组下的服务器列表
-  - deploy_list      分组下的可部署项目列表（部署依据）
-  - deploy_publish   发布（触发真实部署）指定项目
-  - deploy_progress  按发布令牌轮询发布进度
+  - servers          分组下的服务器列表（支持 server_id/server_name 寻址）
+  - deploy_list      分组下的可部署项目列表（部署依据，支持按 name 过滤）
+  - deploy_publish   发布（触发真实部署）项目，confirm 两段式确认闸门
+  - deploy_progress  按发布令牌查询发布进度，状态归一 + 可选服务端阻塞等待
   - exec             在指定服务器上一次性执行 shell 命令
+
+所有工具返回结构化 dict（MCP structuredContent；旧客户端退化为 JSON 文本）。
+「需要选择」（多分组/多服务器/多项目同名）为正常返回：{needSelect: true, ...候选}，
+不抛异常；只有真正的失败才走 error 通道。
 
 认证：账号密码自动登录换取 JWT cookie；每次响应的 Set-Cookie 新 token
 即时持久化（goploy 为滑动续期，活跃状态下永不过期）。
@@ -27,9 +31,11 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Annotated, Any
 from urllib.parse import quote, urlsplit
 
 from mcp.server.fastmcp import FastMCP
+from pydantic import Field
 
 CONFIG_PATH = Path("~/.config/goploy-mcp/config.json").expanduser()
 STATE_DIR = Path("~/.cache/goploy-mcp").expanduser()
@@ -39,6 +45,10 @@ LOGIN_EXPIRED = 10086
 ACCOUNT_DISABLED = 10000
 
 DEPLOY_STATE = {0: "未部署", 1: "部署中", 2: "部署成功", 3: "部署失败"}
+# 状态归一枚举（所有 deploy_progress 返回统一带 status 字段）：
+PROGRESS_STATUS = {0: "failed", 1: "running", 2: "success"}       # getPublishProgress 的 state
+DEPLOY_STATE_TO_STATUS = {0: "unknown", 1: "running", 2: "success", 3: "failed"}  # getList 的 deployState（0=未部署→unknown）
+PROGRESS_INTERVAL = 2  # deploy_progress 轮询间隔（秒）
 
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b\][^\x07]*(?:\x07|\x1b\\)|\x1b[=>]")
 PROMPT_RE = re.compile(r"\][#$] ")
@@ -185,8 +195,17 @@ def get_namespaces() -> list[dict]:
     raise GoployError("登录响应不含分组列表，当前 goploy 版本不受支持")
 
 
-def resolve_namespace(namespace_id: int | None) -> tuple[int, list[dict]]:
-    """解析目标分组：显式指定则校验；未指定时唯一分组自动选、多分组要求明确。"""
+def _need_select(kind: str, key: str, items: list[dict]) -> dict:
+    """「请选择」结构化返回：成功语义（附全量候选），不走异常通道"""
+    kind_cn = {"namespace": "分组", "server": "服务器", "project": "项目"}[kind]
+    id_field = {"namespace": "namespace_id", "server": "server_id 或 server_name",
+                "project": "project_id 或 project_name"}[kind]
+    return {"needSelect": True, "type": kind, key: items,
+            "hint": f"存在多个{kind_cn}，请选定后带 {id_field} 参数重试（候选见 {key}）"}
+
+
+def pick_namespace(namespace_id: int | None) -> int | None:
+    """选定分组 id：显式指定则校验；未指定时唯一分组自动选、多分组返回 None（待选）"""
     nss = get_namespaces()
     if namespace_id is not None:
         known = {ns["namespaceId"] for ns in nss}
@@ -194,25 +213,61 @@ def resolve_namespace(namespace_id: int | None) -> tuple[int, list[dict]]:
             raise GoployError(
                 f"namespace_id={namespace_id} 不在可用分组中: "
                 + json.dumps(nss, ensure_ascii=False))
-        return namespace_id, nss
-    if len(nss) == 1:
-        return nss[0]["namespaceId"], nss
-    raise GoployError("存在多个分组，请先调用 namespaces 查看并指定 namespace_id: "
-                      + json.dumps(nss, ensure_ascii=False))
+        return namespace_id
+    return nss[0]["namespaceId"] if len(nss) == 1 else None
 
 
-def resolve_server(namespace_id: int | None, server_id: int | None) -> tuple[int, int]:
-    """解析分组与服务器：server_id 未指定时，分组内唯一服务器自动选。"""
-    ns_id, _ = resolve_namespace(namespace_id)
+def _server_brief(servers: list[dict]) -> list[dict]:
+    return [{"id": s.get("id"), "name": s.get("name"), "ip": s.get("ip")} for s in servers]
+
+
+def pick_server(ns_id: int, server_id: int | None, server_name: str = "") -> tuple[int | None, list[dict]]:
+    """选定服务器 id：server_id 显式优先；server_name 唯一匹配自动解析。
+    返回 (server_id, 候选)；server_id 为 None 时候选非空（多义或未指定且多台）"""
     if server_id is not None:
-        return ns_id, server_id
+        return server_id, []
     data = api_call("/server/getOption", namespace_id=ns_id)
     servers = (data or {}).get("list") or []
+    if server_name:
+        low = server_name.strip().lower()
+        hits = [s for s in servers if str(s.get("name", "")).strip().lower() == low]
+        if len(hits) == 1:
+            return int(hits[0]["id"]), []
+        if not hits:
+            raise GoployError(f"server_name={server_name!r} 无匹配。可用服务器: "
+                              + json.dumps(_server_brief(servers), ensure_ascii=False))
+        return None, _server_brief(hits)
     if len(servers) == 1:
-        return ns_id, int(servers[0]["id"])
-    brief = [{"id": s.get("id"), "name": s.get("name"), "ip": s.get("ip")} for s in servers]
-    raise GoployError("该分组存在多台服务器，请指定 server_id: "
-                      + json.dumps(brief, ensure_ascii=False))
+        return int(servers[0]["id"]), []
+    return None, _server_brief(servers)
+
+
+def _project_brief(projects: list[dict]) -> list[dict]:
+    return [{"id": p.get("id"), "name": p.get("name"), "branch": p.get("branch"),
+             "deployStateDesc": DEPLOY_STATE.get(p.get("deployState"), "未知")}
+            for p in projects]
+
+
+def pick_project(ns_id: int, project_id: int | None, project_name: str = "") -> tuple[dict | None, list[dict]]:
+    """选定项目（返回 getList 原始条目）：project_id 显式优先（校验存在）；
+    project_name 唯一匹配自动解析。返回 (项目, 候选)；项目为 None 时候选非空（多义）"""
+    projects = deploy_list_raw(ns_id)
+    if project_id is not None:
+        for p in projects:
+            if p.get("id") == int(project_id):
+                return p, []
+        raise GoployError(f"project_id={project_id} 不存在。可用项目: "
+                          + json.dumps(_project_brief(projects), ensure_ascii=False))
+    if project_name:
+        low = project_name.strip().lower()
+        hits = [p for p in projects if str(p.get("name", "")).strip().lower() == low]
+        if len(hits) == 1:
+            return hits[0], []
+        if not hits:
+            raise GoployError(f"project_name={project_name!r} 无匹配。可用项目: "
+                              + json.dumps(_project_brief(projects), ensure_ascii=False))
+        return None, _project_brief(hits)
+    return None, _project_brief(projects)
 
 
 def deploy_list_raw(namespace_id: int) -> list[dict]:
@@ -427,39 +482,51 @@ def _extract_token_from_raw(head: str) -> str:
 
 mcp = FastMCP("goploy-mcp")
 
+_NS_DESC = ("分组(namespace) id；多分组账号必须指定，合法值用 namespaces 工具查看"
+            "（多分组时不传会返回 needSelect 提示与候选列表）")
+
 
 @mcp.tool()
-def user_info() -> str:
+def user_info() -> dict[str, Any]:
     """获取当前 goploy 登录用户信息（用户名/角色/权限）。"""
     nss = get_namespaces()
     ns_id = nss[0]["namespaceId"] if nss else 0
     data = api_call("/user/info", namespace_id=ns_id)
-    return json.dumps(data, ensure_ascii=False, indent=2)
+    return {"userInfo": data}
 
 
 @mcp.tool()
-def namespaces() -> str:
-    """列出当前账号可用的所有分组(namespace)。"""
-    return json.dumps(get_namespaces(), ensure_ascii=False, indent=2)
+def namespaces() -> dict[str, Any]:
+    """列出当前账号可用的所有分组(namespace)，供其他工具指定 namespace_id。"""
+    return {"namespaces": get_namespaces()}
 
 
 @mcp.tool()
-def servers(namespace_id: int | None = None) -> str:
-    """列出分组下的服务器。namespace_id 不传时：唯一分组自动选择，多分组会返回分组列表提示选择。"""
-    ns_id, _ = resolve_namespace(namespace_id)
+def servers(namespace_id: Annotated[int | None, Field(description=_NS_DESC)] = None) -> dict[str, Any]:
+    """列出分组下的服务器（id/name/ip/负责人）。namespace_id 不传时：唯一分组自动选择，
+    多分组返回 needSelect 与候选列表。"""
+    ns_id = pick_namespace(namespace_id)
+    if ns_id is None:
+        return _need_select("namespace", "namespaces", get_namespaces())
     data = api_call("/server/getOption", namespace_id=ns_id)
     servers_ = (data or {}).get("list") or []
     brief = [{"id": s.get("id"), "name": s.get("name"), "ip": s.get("ip"),
               "owner": s.get("owner"), "description": s.get("description")} for s in servers_]
-    return json.dumps(brief, ensure_ascii=False, indent=2)
+    return {"namespaceId": ns_id, "count": len(brief), "servers": brief}
 
 
 @mcp.tool()
-def deploy_list(namespace_id: int | None = None) -> str:
-    """列出分组下的可部署项目（部署依据：项目 id、分支、部署状态、最近发布令牌等）。
-    namespace_id 不传时：唯一分组自动选择，多分组会返回分组列表提示选择。"""
-    ns_id, _ = resolve_namespace(namespace_id)
+def deploy_list(namespace_id: Annotated[int | None, Field(description=_NS_DESC)] = None,
+                name: Annotated[str | None, Field(description="按项目名子串过滤（可选，大小写不敏感）")] = None) -> dict[str, Any]:
+    """列出分组下的可部署项目（部署依据：项目 id/name、分支、部署状态、最近发布令牌等）。
+    namespace_id 不传时：唯一分组自动选择，多分组返回 needSelect 与候选列表。"""
+    ns_id = pick_namespace(namespace_id)
+    if ns_id is None:
+        return _need_select("namespace", "namespaces", get_namespaces())
     projects = deploy_list_raw(ns_id)
+    if name:
+        low = name.strip().lower()
+        projects = [p for p in projects if low in str(p.get("name", "")).lower()]
     brief = [{"id": p.get("id"), "name": p.get("name"), "repoType": p.get("repoType"),
               "url": p.get("url"), "branch": p.get("branch"), "path": p.get("path"),
               "environment": p.get("environment"), "review": p.get("review"),
@@ -467,48 +534,65 @@ def deploy_list(namespace_id: int | None = None) -> str:
               "deployStateDesc": DEPLOY_STATE.get(p.get("deployState"), "未知"),
               "publisherName": p.get("publisherName"), "updateTime": p.get("updateTime"),
               "lastPublishToken": p.get("lastPublishToken")} for p in projects]
-    return json.dumps(brief, ensure_ascii=False, indent=2)
+    return {"namespaceId": ns_id, "count": len(brief), "projects": brief,
+            "filter": name or None}
 
 
 @mcp.tool()
-def deploy_publish(project_id: int, commit: str = "", branch: str = "",
-                   server_ids: list[int] | None = None,
-                   namespace_id: int | None = None) -> str:
-    """发布（触发真实部署）指定项目，返回发布令牌 token，可用 deploy_progress 轮询进度。
+def deploy_publish(
+    project_id: Annotated[int | None, Field(description="项目 id（deploy_list 里的 id）；与 project_name 二选一，优先于 project_name")] = None,
+    project_name: Annotated[str, Field(description="项目名（与 project_id 二选一，大小写不敏感；须唯一匹配，多义会返回候选）")] = "",
+    confirm: Annotated[bool, Field(description="发布确认闸门：不传或 false 时只返回待发布项目摘要不执行；确认无误后带 confirm=true 才真正触发发布")] = False,
+    commit: Annotated[str, Field(description="要发布的 commit，留空用项目当前配置")] = "",
+    branch: Annotated[str, Field(description="要发布的分支，留空用项目默认分支")] = "",
+    server_ids: Annotated[list[int] | None, Field(description="可选，仅发布到项目绑定的部分服务器（灰度发布）")] = None,
+    namespace_id: Annotated[int | None, Field(description=_NS_DESC)] = None,
+) -> dict[str, Any]:
+    """发布（触发真实部署）项目，两段式确认：
+    1) 首次调用（不带 confirm=true）返回待发布项目摘要与参数（confirmRequired=true），不执行任何变更；
+    2) 核对无误后带 confirm=true 重新调用，才真正发布。
     commit/branch 留空则使用项目配置的默认值；开启审核(review)的项目必须提供 commit。
-    server_ids 可选，传入后仅发布到项目绑定的部分服务器（灰度发布）。
-    部分自建服务端 publish 不回 token，会自动查 deploy_list 兜底取 lastPublishToken 与初始状态。
-    注意：会真实执行发布，请先用 deploy_list 确认 project_id。"""
-    ns_id, _ = resolve_namespace(namespace_id)
-    body: dict = {"projectId": int(project_id), "commit": commit, "branch": branch}
+    部分自建服务端 publish 不回 token，会自动查 deploy_list 兜底取 lastPublishToken 与初始状态。"""
+    ns_id = pick_namespace(namespace_id)
+    if ns_id is None:
+        return _need_select("namespace", "namespaces", get_namespaces())
+    if project_id is None and not project_name:
+        raise GoployError("必须提供 project_id 或 project_name 其一（可用 deploy_list 查看项目）")
+    project, candidates = pick_project(ns_id, project_id, project_name)
+    if project is None:
+        return _need_select("project", "projects", candidates)
+    pid = int(project["id"])
+    summary = project_summary(project)
+    if not confirm:
+        return {"confirmRequired": True, "project": summary,
+                "publishParams": {"projectId": pid, "commit": commit or "(项目默认)",
+                                  "branch": branch or "(项目默认)",
+                                  "serverIds": [int(s) for s in server_ids] if server_ids else "(项目全部服务器)"},
+                "hint": "以上为即将发布的项目与参数，确认无误后带 confirm=true 重新调用本工具触发发布"}
+    body: dict = {"projectId": pid, "commit": commit, "branch": branch}
     if server_ids:
         body["serverIds"] = [int(s) for s in server_ids]
     data = api_call("/deploy/publish", "POST", body, namespace_id=ns_id)
     token = data.get("token", "") if isinstance(data, dict) else ""
-    result: dict = {"token": token}
+    result: dict = {"token": token, "tokenSource": "publish", "project": summary}
     if not token:
         # 兜底：服务端不回 token 时立即查 getList 取 lastPublishToken 与初始状态
         for p in deploy_list_raw(ns_id):
-            if p.get("id") == int(project_id):
-                result.update(project_summary(p))
+            if p.get("id") == pid:
+                result["project"] = project_summary(p)
                 result["token"] = p.get("lastPublishToken") or ""
                 result["tokenSource"] = "getList"
                 break
-    result["hint"] = ("发布已触发，可用 deploy_progress(last_publish_token=token) 轮询进度"
+    result["hint"] = ("发布已触发，可用 deploy_progress(last_publish_token=token, wait_seconds=60) 等待完成"
                       if result["token"]
                       else "发布已触发，但未能获取发布令牌；可用 deploy_list 轮询项目 deployState")
-    return json.dumps(result, ensure_ascii=False, indent=2)
+    return result
 
 
-@mcp.tool()
-def deploy_progress(last_publish_token: str, namespace_id: int | None = None) -> str:
-    """按发布令牌查询发布进度：state 1=进行中 2=完成 0=失败，附当前阶段 stage 与错误信息 message。
-    令牌来自 deploy_publish 返回或 deploy_list 里的 lastPublishToken。
-    部分自建服务端没有 getPublishProgress 路由（No such method），将自动回退为
-    deploy_list 按令牌匹配项目并返回 deployState（0=失败 1=部署中 2=成功 3=失败的语义见 deployStateDesc）。"""
-    ns_id, _ = resolve_namespace(namespace_id)
+def _progress_once(ns_id: int, token: str) -> dict:
+    """查询一次发布进度并归一状态（status 统一，原始口径字段透传）"""
     try:
-        data = api_call(f"/deploy/getPublishProgress?lastPublishToken={quote(last_publish_token)}",
+        data = api_call(f"/deploy/getPublishProgress?lastPublishToken={quote(token)}",
                         namespace_id=ns_id)
     except GoployError as orig:
         # 回退：无 getPublishProgress 路由的自建服务端，用 getList 按令牌匹配项目状态
@@ -517,25 +601,66 @@ def deploy_progress(last_publish_token: str, namespace_id: int | None = None) ->
         except GoployError:
             raise orig
         for p in projects:
-            if p.get("lastPublishToken") == last_publish_token:
+            if p.get("lastPublishToken") == token:
                 out = project_summary(p)
+                out["status"] = DEPLOY_STATE_TO_STATUS.get(p.get("deployState"), "unknown")
                 out["source"] = "fallback:getList"
-                return json.dumps(out, ensure_ascii=False, indent=2)
+                return out
         raise
-    if isinstance(data, dict):
-        data = dict(data, stateDesc={0: "失败", 1: "进行中", 2: "完成"}.get(data.get("state"), "未知"))
-    return json.dumps(data, ensure_ascii=False, indent=2)
+    state = data.get("state") if isinstance(data, dict) else None
+    out = dict(data) if isinstance(data, dict) else {"raw": data}
+    out["status"] = PROGRESS_STATUS.get(state, "unknown")
+    out["stateDesc"] = {0: "失败", 1: "进行中", 2: "完成"}.get(state, "未知")
+    out["source"] = "getPublishProgress"
+    return out
 
 
 @mcp.tool()
-def exec(command: str, server_id: int | None = None,
-         namespace_id: int | None = None, timeout_s: int = 8) -> str:
-    """在 goploy 管理的服务器上一次性执行 shell 命令，返回终端输出（已清理 ANSI）。
+def deploy_progress(
+    last_publish_token: Annotated[str, Field(description="发布令牌，来自 deploy_publish 返回或 deploy_list 的 lastPublishToken")],
+    namespace_id: Annotated[int | None, Field(description=_NS_DESC)] = None,
+    wait_seconds: Annotated[int, Field(description="服务端阻塞等待直到部署到终态（success/failed）再返回，0-120 秒；无 sleep 的调用环境推荐传 60 一次拿结果")] = 0,
+) -> dict[str, Any]:
+    """按发布令牌查询发布进度。返回统一状态 status（归一枚举）：
+    running=进行中 / success=成功 / failed=失败 / unknown=未知（如回退口径的「未部署」）。
+    原始口径字段一并透传：getPublishProgress 路径为 state（1=进行中 2=完成 0=失败）+ stateDesc；
+    自建服务端无该路由时自动回退 deploy_list 按令牌匹配（source=fallback:getList），
+    透传 deployState（0=未部署 1=部署中 2=成功 3=失败）+ deployStateDesc，调用方无需区分两套口径。
+    wait_seconds>0 时在服务端轮询直至终态或超时（超时返回当前状态且 done=false）。"""
+    ns_id = pick_namespace(namespace_id)
+    if ns_id is None:
+        return _need_select("namespace", "namespaces", get_namespaces())
+    wait_seconds = max(0, min(int(wait_seconds), 120))
+    start = time.monotonic()
+    while True:
+        out = _progress_once(ns_id, last_publish_token)
+        done = out.get("status") in ("success", "failed")
+        elapsed = time.monotonic() - start
+        if done or elapsed >= wait_seconds:
+            out["done"] = done
+            out["waitedSeconds"] = round(elapsed, 1)
+            return out
+        time.sleep(PROGRESS_INTERVAL)
+
+
+@mcp.tool()
+def exec(command: str,
+         server_id: Annotated[int | None, Field(description="服务器 id（可用 servers 工具查看）；与 server_name 二选一，优先于 server_name")] = None,
+         server_name: Annotated[str, Field(description="服务器名（与 server_id 二选一，大小写不敏感；须唯一匹配，多义会返回候选）")] = "",
+         namespace_id: Annotated[int | None, Field(description=_NS_DESC)] = None,
+         timeout_s: Annotated[int, Field(description="命令超时秒数 1-120，交互式命令会被切断")] = 8) -> dict[str, Any]:
+    """在 goploy 管理的服务器上一次性执行 shell 命令，返回 {serverId, output}（output 已清理 ANSI）。
     适合 ps/df/cat/脚本等一次性命令；交互式命令(如 top)会在 timeout_s 秒后被切断。
-    server_id/namespace_id 不传时自动解析（唯一则自动选，多个会返回列表提示选择）。"""
+    server_id/server_name 都不传时自动解析（唯一则自动选，多台返回 needSelect 与候选列表）。"""
     timeout_s = max(1, min(int(timeout_s), 120))
-    ns_id, sid = resolve_server(namespace_id, server_id)
-    return ws_exec(command, sid, ns_id, timeout_s) or "(无输出)"
+    ns_id = pick_namespace(namespace_id)
+    if ns_id is None:
+        return _need_select("namespace", "namespaces", get_namespaces())
+    sid, candidates = pick_server(ns_id, server_id, server_name)
+    if sid is None:
+        return _need_select("server", "servers", candidates)
+    output = ws_exec(command, sid, ns_id, timeout_s) or "(无输出)"
+    return {"serverId": sid, "output": output}
 
 
 if __name__ == "__main__":

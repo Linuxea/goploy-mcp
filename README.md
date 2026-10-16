@@ -32,12 +32,18 @@ uv run test_goploy_mcp.py
 
 ## Tools
 
+所有工具返回结构化 JSON（MCP structuredContent；旧客户端退化为 JSON 文本）。
+「需要选择」（多分组/多服务器/项目同名）为正常返回 `{needSelect: true, 候选列表}`，不抛异常。
+
 | tool | 参数 | 说明 |
 |---|---|---|
 | `user_info` | - | 当前登录用户信息 |
 | `namespaces` | - | 分组列表（登录响应自带，冷启动零配置） |
-| `servers` | `namespace_id?` | 分组下服务器列表；分组唯一自动选，多分组提示选择 |
-| `exec` | `command`、`server_id?`、`namespace_id?`、`timeout_s?`(默认8s) | 一次性 WS 连接执行命令，输出已清理 ANSI 与登录横幅；分组/服务器唯一时自动选 |
+| `servers` | `namespace_id?` | 分组下服务器列表；分组唯一自动选，多分组返回 needSelect 候选 |
+| `deploy_list` | `namespace_id?`、`name?` | 可部署项目列表（id/name、分支、deployState、lastPublishToken）；`name` 为子串过滤 |
+| `deploy_publish` | `project_id?`/`project_name?`、`confirm`、`commit?`、`branch?`、`server_ids?`、`namespace_id?` | 两段式确认：不带 `confirm=true` 只返回待发布摘要；确认后才真发。项目可按 id 或唯一 name 寻址；`server_ids` 灰度 |
+| `deploy_progress` | `last_publish_token`、`wait_seconds?`、`namespace_id?` | 发布进度，统一 `status: running/success/failed/unknown`（两套服务端口径已归一）；`wait_seconds` 服务端阻塞等到终态，无 sleep 环境推荐 `wait_seconds=60` 一次拿结果 |
+| `exec` | `command`、`server_id?`/`server_name?`、`namespace_id?`、`timeout_s?`(默认8s) | 一次性 WS 连接执行命令，返回 `{serverId, output}`（已清理 ANSI 与登录横幅）；服务器可按 id 或唯一 name 寻址 |
 
 ## 认证机制
 
