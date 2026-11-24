@@ -44,6 +44,10 @@ STATE_PATH = STATE_DIR / "state.json"
 LOGIN_EXPIRED = 10086
 ACCOUNT_DISABLED = 10000
 
+# WAF 会拦截 Python-urllib 默认 UA（Python-urllib/3.x → HTTP 403），全链路统一伪装浏览器 UA
+USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+              "(KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36")
+
 DEPLOY_STATE = {0: "未部署", 1: "部署中", 2: "部署成功", 3: "部署失败"}
 # 状态归一枚举（所有 deploy_progress 返回统一带 status 字段）：
 PROGRESS_STATUS = {0: "failed", 1: "running", 2: "success"}       # getPublishProgress 的 state
@@ -107,6 +111,7 @@ def _http(path: str, method: str = "GET", body: dict | None = None,
     url = cfg["host"].rstrip("/") + path
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method)
+    req.add_header("User-Agent", USER_AGENT)
     req.add_header("Accept", "application/json")
     req.add_header("G-N-ID", str(namespace_id))
     if data is not None:
@@ -309,7 +314,7 @@ class _WS:
                    f"Upgrade: websocket\r\nConnection: Upgrade\r\n"
                    f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
                    f"Origin: {parts.scheme}://{hostname}:{port}\r\n"
-                   f"Cookie: {cookie}\r\nUser-Agent: goploy-mcp\r\n\r\n")
+                   f"Cookie: {cookie}\r\nUser-Agent: {USER_AGENT}\r\n\r\n")
             sock.sendall(req.encode())
             head = b""
             while b"\r\n\r\n" not in head:
