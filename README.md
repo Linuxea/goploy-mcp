@@ -4,23 +4,51 @@ goploy 运维平台的 MCP server（stdio），提供用户/分组/服务器查�
 
 ## 配置
 
-`~/.config/goploy-mcp/config.json`（600 权限，含明文密码，勿入库）：
+凭证通过环境变量注入（推荐在 OpenCode 的 `.opencode/opencode.json` 里给 mcp server 配 `environment`）：
+
+| 环境变量 | 说明 |
+|---|---|
+| `GOPLOY_HOST` | goploy 实例地址（含协议，如 `http://goploy.example.com:9001`） |
+| `GOPLOY_ACCOUNT` | 登录账号 |
+| `GOPLOY_PASSWORD` | 登录密码 |
+
+三个变量缺任何一个，server 能启动但所有 tool 调用会报「缺少凭证配置」。示例：
 
 ```json
 {
-  "host": "http://goploy.example.com:9001",
-  "account": "xxx",
-  "password": "xxx"
+  "mcp": {
+    "servers": {
+      "goploy": {
+        "type": "local",
+        "command": ["uv", "tool", "run", "--from", "git+https://github.com/Linuxea/goploy-mcp.git", "goploy-mcp"],
+        "environment": {
+          "GOPLOY_HOST": "http://goploy.example.com:9001",
+          "GOPLOY_ACCOUNT": "xxx",
+          "GOPLOY_PASSWORD": "xxx"
+        }
+      }
+    }
+  }
 }
 ```
 
+> 旧版从 `~/.config/goploy-mcp/config.json` 读凭证，已移除：迁移时把三个字段填进 environment 即可。
+
 ## 运行
 
+无需本地代码（推荐，OpenCode 等宿主即此方式）：
+
 ```bash
-uv run ~/project/goploy-mcp/goploy_mcp.py
+uv tool run --from git+https://github.com/Linuxea/goploy-mcp.git goploy-mcp
 ```
 
-依赖通过 PEP 723 内联声明（仅 `mcp` SDK），首次运行由 uv 自动安装。
+本地开发：
+
+```bash
+uv sync && uv run goploy-mcp
+```
+
+依赖在 `pyproject.toml` 声明（仅 `mcp` SDK）、`uv.lock` 锁定，包形态与 showdoc-mcp 等统一；单模块实现在 `src/goploy_mcp/server.py`。
 
 ## 测试
 

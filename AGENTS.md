@@ -1,13 +1,13 @@
 # AGENTS.md
 
-单文件 MCP server：所有代码在 `goploy_mcp.py`（goploy 运维平台 stdio MCP）。无 CI、无 lint 配置；离线单测在 `test_goploy_mcp.py`。
+goploy 运维平台 stdio MCP server：实现为单模块包 `src/goploy_mcp/server.py`（标准 src 布局，入口 `goploy-mcp`，形态与 showdoc-mcp 等统一）。无 CI、无 lint 配置；离线单测在 `test_goploy_mcp.py`。
 
 ## 运行
 
-- `uv run goploy_mcp.py` — 依赖走 PEP 723 内联声明（仅 `mcp` SDK），uv 自动安装；无 pyproject/requirements
-- 运行时需 `~/.config/goploy-mcp/config.json`（host/account/password）；缺配置时 server 能启动，但所有 tool 调用报错。token 与分组缓存在 `~/.cache/goploy-mcp/state.json`
+- 无需本地代码：`uv tool run --from git+https://github.com/Linuxea/goploy-mcp.git goploy-mcp`（每次运行跟随 master 最新提交）；本地开发 `uv sync && uv run goploy-mcp`
+- 凭证只从环境变量 `GOPLOY_HOST/GOPLOY_ACCOUNT/GOPLOY_PASSWORD` 读取（宿主通过 mcp `environment` 注入，参考各项目 `.opencode/opencode.json`）；缺失时 server 能启动，但所有 tool 调用报错。token 与分组缓存在 `~/.cache/goploy-mcp/state.json`
 - 测试：`uv run test_goploy_mcp.py`（测试文件自带 PEP 723 头，全 mock 离线，不连真实实例）
-- 改动后最低验证：`python3 -m py_compile goploy_mcp.py` + 跑单测；功能验证只能连真实 goploy 实例手动测
+- 改动后最低验证：`uv run test_goploy_mcp.py` + `uv build`；功能验证只能连真实 goploy 实例手动测
 
 ## 关键约束
 

@@ -1,7 +1,3 @@
-# /// script
-# requires-python = ">=3.10"
-# dependencies = ["mcp>=1.2.0,<2"]
-# ///
 """goploy-mcp: goploy 运维平台 MCP server (stdio)
 
 封装 goploy 的用户/分组/服务器/部署查询与远程命令执行：
@@ -37,9 +33,13 @@ from urllib.parse import quote, urlsplit
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
-CONFIG_PATH = Path("~/.config/goploy-mcp/config.json").expanduser()
 STATE_DIR = Path("~/.cache/goploy-mcp").expanduser()
 STATE_PATH = STATE_DIR / "state.json"
+
+# 凭证来源的环境变量（推荐方式，可由 OpenCode 等宿主通过 mcp environment 注入）
+ENV_HOST = "GOPLOY_HOST"
+ENV_ACCOUNT = "GOPLOY_ACCOUNT"
+ENV_PASSWORD = "GOPLOY_PASSWORD"
 
 LOGIN_EXPIRED = 10086
 ACCOUNT_DISABLED = 10000
@@ -67,12 +67,17 @@ class WSRejectedError(GoployError):
 
 
 def load_config() -> dict:
-    if not CONFIG_PATH.exists():
-        raise GoployError(f"缺少配置文件 {CONFIG_PATH}，需要字段 host/account/password")
-    cfg = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-    for key in ("host", "account", "password"):
-        if not cfg.get(key):
-            raise GoployError(f"配置文件缺少字段: {key}")
+    """凭证加载：只读环境变量 GOPLOY_HOST/GOPLOY_ACCOUNT/GOPLOY_PASSWORD
+    （由 OpenCode 等宿主通过 mcp environment 注入）。返回 {host, account, password}。"""
+    cfg = {"host": os.environ.get(ENV_HOST, "").strip(),
+           "account": os.environ.get(ENV_ACCOUNT, "").strip(),
+           "password": os.environ.get(ENV_PASSWORD, "").strip()}
+    missing = [k for k, v in cfg.items() if not v]
+    if missing:
+        raise GoployError(
+            f"缺少凭证配置: {', '.join(missing)}。"
+            f"请设置环境变量 {ENV_HOST}/{ENV_ACCOUNT}/{ENV_PASSWORD}"
+        )
     return cfg
 
 
@@ -125,7 +130,7 @@ def _http(path: str, method: str = "GET", body: dict | None = None,
     except urllib.error.HTTPError as e:
         raise GoployError(f"HTTP {e.code}: {path} {e.reason}")
     except (urllib.error.URLError, TimeoutError, OSError) as e:
-        raise GoployError(f"请求 goploy 失败: {e}（检查 config.host 与网络）")
+        raise GoployError(f"请求 goploy 失败: {e}（检查 GOPLOY_HOST/网络连通性）")
     except json.JSONDecodeError:
         raise GoployError(f"响应不是 JSON: {path}")
     return int(payload.get("code", -1)), payload.get("message", ""), payload.get("data"), new_token
@@ -140,7 +145,7 @@ def login() -> dict:
     )
     if code != 0:
         raise GoployError(
-            f"goploy 登录失败: {msg}（连续失败会锁号 15 分钟，请检查 config.json 后再试）"
+            f"goploy 登录失败: {msg}（连续失败会锁号 15 分钟，请检查 GOPLOY_* 环境变量后再试）"
         )
     token = ""
     namespaces = []
@@ -668,5 +673,10 @@ def exec(command: str,
     return {"serverId": sid, "output": output}
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """stdio MCP server 入口（pyproject [project.scripts] 指向这里）"""
     mcp.run()
+
+
+if __name__ == "__main__":
+    main()

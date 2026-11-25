@@ -17,9 +17,9 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).parent))
+sys.path.insert(0, str(Path(__file__).parent / "src"))
 
-import goploy_mcp as g
+import goploy_mcp.server as g
 
 
 # ---------------- 测试替身 ----------------
@@ -186,7 +186,7 @@ class TestFrames(unittest.TestCase):
 
 # ---------------- _WS.connect 握手 ----------------
 
-@mock.patch("goploy_mcp.socket.create_connection")
+@mock.patch("goploy_mcp.server.socket.create_connection")
 class TestConnect(unittest.TestCase):
     def test_handshake_ok_and_headers(self, create_conn):
         sock = FakeSock(b"HTTP/1.1 101 Switching Protocols\r\n"
@@ -277,6 +277,38 @@ class TestLogin(unittest.TestCase):
             with self.assertRaises(g.GoployError) as cm:
                 g.login()
         self.assertIn("登录失败", str(cm.exception))
+
+
+class TestLoadConfig(unittest.TestCase):
+    def _env(self, **kv):
+        """清空 GOPLOY_* 后注入给定值"""
+        base = {k: "" for k in ("GOPLOY_HOST", "GOPLOY_ACCOUNT", "GOPLOY_PASSWORD")}
+        base.update(kv)
+        return mock.patch.dict(g.os.environ, base, clear=False)
+
+    def test_env_all_set(self):
+        with self._env(GOPLOY_HOST="http://h", GOPLOY_ACCOUNT="a", GOPLOY_PASSWORD="p"):
+            cfg = g.load_config()
+        self.assertEqual(cfg, {"host": "http://h", "account": "a", "password": "p"})
+
+    def test_env_values_stripped(self):
+        with self._env(GOPLOY_HOST=" http://h \n", GOPLOY_ACCOUNT=" a ", GOPLOY_PASSWORD=" p "):
+            cfg = g.load_config()
+        self.assertEqual(cfg, {"host": "http://h", "account": "a", "password": "p"})
+
+    def test_missing_raises_with_all_var_names(self):
+        with self._env():
+            with self.assertRaises(g.GoployError) as cm:
+                g.load_config()
+        msg = str(cm.exception)
+        for fragment in ("GOPLOY_HOST", "GOPLOY_ACCOUNT", "GOPLOY_PASSWORD"):
+            self.assertIn(fragment, msg)
+
+    def test_partial_missing_lists_fields(self):
+        with self._env(GOPLOY_HOST="http://h"):
+            with self.assertRaises(g.GoployError) as cm:
+                g.load_config()
+        self.assertIn("account, password", str(cm.exception))
 
 
 class TestState(unittest.TestCase):
