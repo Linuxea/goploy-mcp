@@ -1,7 +1,7 @@
 [project]
 name = "goploy-mcp"
 version = "0.1.0"
-description = "goploy 运维平台 MCP server：分组/服务器/项目查询、发布与远程命令执行（stdio）"
+description = "goploy 运维平台 MCP server：分组/服务器/项目查询、发布、远程命令执行与文件上传（stdio）"
 readme = "README.md"
 authors = [
     { name = "linuxea", email = "linuxea@foxmail.com" }

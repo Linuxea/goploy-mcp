@@ -1,6 +1,6 @@
 # goploy-mcp
 
-goploy 运维平台的 MCP server（stdio），提供用户/分组/服务器查询与远程命令执行。
+goploy 运维平台的 MCP server（stdio），提供用户/分组/服务器查询、远程命令执行与文件上传。
 
 ## 配置
 
@@ -72,6 +72,7 @@ uv run test_goploy_mcp.py
 | `deploy_publish` | `project_id?`/`project_name?`、`confirm`、`commit?`、`branch?`、`server_ids?`、`namespace_id?` | 两段式确认：不带 `confirm=true` 只返回待发布摘要；确认后才真发。项目可按 id 或唯一 name 寻址；`server_ids` 灰度 |
 | `deploy_progress` | `last_publish_token`、`wait_seconds?`、`namespace_id?` | 发布进度，统一 `status: running/success/failed/unknown`（两套服务端口径已归一）；`wait_seconds` 服务端阻塞等到终态，无 sleep 环境推荐 `wait_seconds=60` 一次拿结果 |
 | `exec` | `command`、`server_id?`/`server_name?`、`namespace_id?`、`timeout_s?`(默认8s) | 一次性 WS 连接执行命令，返回 `{serverId, output}`（已清理 ANSI 与登录横幅）；服务器可按 id 或唯一 name 寻址 |
+| `upload_file` | `local_path`、`remote_dir`、`server_id?`/`server_name?`、`namespace_id?`、`filename?`、`timeout_s?`(默认60s) | 上传本地单文件到服务器绝对目录（`POST /server/uploadFile`，multipart 字段 `file`，目录需已存在、同名覆盖）；返回 `remotePath`/`size`/`md5` 等，可用 md5 在服务器上核对 |
 
 ## 认证机制
 
@@ -84,6 +85,8 @@ uv run test_goploy_mcp.py
 ## 原理备注
 
 - HTTP 走 `urllib`；`G-N-ID` 请求头带分组 ID（goploy 所有已鉴权接口必带）
+- `upload_file` 走 `POST /server/uploadFile?G-N-ID=<ns>&id=<serverId>&filePath=<目标目录>`，
+  multipart/form-data 字段名 `file`，文件名由 multipart `filename` 决定（目标目录需已存在）
 - `exec` 走 `/ws/xterm` WebSocket（goploy 后端 SSH 到目标机开 pty），每次执行
   建立新连接、跑完即关（无会话残留）；用引号拆分哨兵 `echo __MCP_"DONE_xx"__`
   判断命令结束，规避 pty 回显造成的提前截断
