@@ -8,6 +8,7 @@
   - deploy_publish   发布（触发真实部署）项目，confirm 两段式确认闸门
   - deploy_progress  按发布令牌查询发布进度，状态归一 + 可选服务端阻塞等待
   - exec             在指定服务器上一次性执行 shell 命令
+  - upload_file      上传本地文件到指定服务器目录（multipart/form-data）
 
 所有工具返回结构化 dict（MCP structuredContent；旧客户端退化为 JSON 文本）。
 「需要选择」（多分组/多服务器/多项目同名）为正常返回：{needSelect: true, ...候选}，
@@ -18,7 +19,9 @@
 """
 
 import base64
+import hashlib
 import json
+import mimetypes
 import os
 import re
 import socket
@@ -28,7 +31,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Annotated, Any
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
@@ -110,21 +113,31 @@ def _extract_token(headers) -> str:
 
 
 def _http(path: str, method: str = "GET", body: dict | None = None,
-          token: str = "", namespace_id: int = 0) -> tuple[int, str, object, str]:
-    """返回 (code, message, data, set_cookie_token)"""
+          token: str = "", namespace_id: int = 0,
+          raw_body: bytes | None = None, content_type: str = "",
+          timeout: int = 15) -> tuple[int, str, object, str]:
+    """返回 (code, message, data, set_cookie_token)
+
+    body 走 JSON；raw_body 用于 multipart 等原始字节请求（此时 content_type 必填）。
+    """
     cfg = load_config()
     url = cfg["host"].rstrip("/") + path
-    data = json.dumps(body).encode() if body is not None else None
+    if raw_body is not None:
+        data = raw_body
+    elif body is not None:
+        data = json.dumps(body).encode()
+    else:
+        data = None
     req = urllib.request.Request(url, data=data, method=method)
     req.add_header("User-Agent", USER_AGENT)
     req.add_header("Accept", "application/json")
     req.add_header("G-N-ID", str(namespace_id))
     if data is not None:
-        req.add_header("Content-Type", "application/json")
+        req.add_header("Content-Type", content_type or "application/json")
     if token:
         req.add_header("Cookie", f"goploy_token={token}")
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
             new_token = _extract_token(resp.headers)
     except urllib.error.HTTPError as e:
@@ -488,6 +501,59 @@ def _extract_token_from_raw(head: str) -> str:
     return m.group(1).strip() if m else ""
 
 
+# ---------------- 文件上传 ----------------
+
+def _build_multipart(filename: str, content: bytes) -> tuple[bytes, str]:
+    """构造单文件 multipart/form-data 请求体，返回 (body, Content-Type 头)"""
+    boundary = "----GoployMcp" + os.urandom(16).hex()
+    ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+    safe_name = filename.replace("\\", "\\\\").replace('"', '\\"')
+    head = (
+        f"--{boundary}\r\n"
+        f'Content-Disposition: form-data; name="file"; filename="{safe_name}"\r\n'
+        f"Content-Type: {ctype}\r\n\r\n"
+    ).encode("utf-8")
+    tail = f"\r\n--{boundary}--\r\n".encode("utf-8")
+    return head + content + tail, f"multipart/form-data; boundary={boundary}"
+
+
+def upload_file_raw(local_path: str, remote_dir: str, filename: str,
+                    server_id: int, namespace_id: int, timeout_s: int) -> dict:
+    """执行 /server/uploadFile 上传（自动登录/续期，token 失效重登一次）"""
+    p = Path(local_path).expanduser()
+    if not p.is_file():
+        raise GoployError(f"本地文件不存在或不是普通文件: {local_path}")
+    content = p.read_bytes()
+    body, ctype = _build_multipart(filename, content)
+    query = urlencode([("G-N-ID", namespace_id), ("id", server_id), ("filePath", remote_dir)])
+    path = f"/server/uploadFile?{query}"
+    st = load_state()
+    if not st.get("token"):
+        st = login()
+
+    def once(token: str):
+        code, msg, data, new_token = _http(
+            path, "POST", token=token, namespace_id=namespace_id,
+            raw_body=body, content_type=ctype, timeout=timeout_s)
+        if new_token:
+            save_state(token=new_token)
+        return code, msg, data
+
+    code, msg, data = once(st["token"])
+    if code == LOGIN_EXPIRED:
+        st = login()
+        code, msg, data = once(st["token"])
+    if code == ACCOUNT_DISABLED:
+        raise GoployError("账号已被禁用，请联系管理员")
+    if code != 0:
+        raise GoployError(f"goploy 接口错误 code={code}: {msg} ({path})")
+    remote_path = "/" + filename if remote_dir == "/" else remote_dir + "/" + filename
+    return {"namespaceId": namespace_id, "serverId": server_id,
+            "localPath": str(p), "remoteDir": remote_dir, "filename": filename,
+            "remotePath": remote_path, "size": len(content),
+            "md5": hashlib.md5(content).hexdigest(), "uploaded": True}
+
+
 # ---------------- MCP tools ----------------
 
 mcp = FastMCP("goploy-mcp")
@@ -671,6 +737,44 @@ def exec(command: str,
         return _need_select("server", "servers", candidates)
     output = ws_exec(command, sid, ns_id, timeout_s) or "(无输出)"
     return {"serverId": sid, "output": output}
+
+
+@mcp.tool()
+def upload_file(
+    local_path: Annotated[str, Field(description="本地文件路径（仅支持单个文件，不支持目录）")],
+    remote_dir: Annotated[str, Field(description="目标服务器上的绝对目录路径（如 /tmp，或 /www/wwwroot/app），目录需已存在")],
+    server_id: Annotated[int | None, Field(description="服务器 id（可用 servers 工具查看）；与 server_name 二选一，优先于 server_name")] = None,
+    server_name: Annotated[str, Field(description="服务器名（与 server_id 二选一，大小写不敏感；须唯一匹配，多义会返回候选）")] = "",
+    namespace_id: Annotated[int | None, Field(description=_NS_DESC)] = None,
+    filename: Annotated[str, Field(description="上传后的文件名（可选，默认用本地文件名；不能包含路径分隔符，同名文件会被覆盖）")] = "",
+    timeout_s: Annotated[int, Field(description="上传 HTTP 请求超时秒数 1-120，默认 60")] = 60,
+) -> dict[str, Any]:
+    """上传本地文件到指定 goploy 服务器目录（POST /server/uploadFile，multipart/form-data 字段名 file）。
+    remote_dir 需为已存在的绝对目录；返回 {namespaceId, serverId, localPath, remotePath, size, md5, uploaded}，
+    可用返回的 md5 在服务器上 md5sum 核对。server_id/server_name 都不传时自动解析（唯一自动选，多台返回 needSelect）。"""
+    local_path = (local_path or "").strip()
+    remote_dir = (remote_dir or "").strip()
+    if not local_path:
+        raise GoployError("local_path 不能为空")
+    if not remote_dir:
+        raise GoployError("remote_dir 不能为空")
+    if not remote_dir.startswith("/"):
+        raise GoployError(f"remote_dir 必须是绝对路径: {remote_dir!r}")
+    remote_dir = remote_dir.rstrip("/") or "/"
+    p = Path(local_path).expanduser()
+    if not p.is_file():
+        raise GoployError(f"本地文件不存在或不是普通文件: {local_path}")
+    name = (filename or "").strip() or p.name
+    if not name or any(ch in name for ch in "/\\\r\n"):
+        raise GoployError(f"filename 不合法: {name!r}（不能包含路径分隔符或换行）")
+    timeout_s = max(1, min(int(timeout_s), 120))
+    ns_id = pick_namespace(namespace_id)
+    if ns_id is None:
+        return _need_select("namespace", "namespaces", get_namespaces())
+    sid, candidates = pick_server(ns_id, server_id, server_name)
+    if sid is None:
+        return _need_select("server", "servers", candidates)
+    return upload_file_raw(local_path, remote_dir, name, sid, ns_id, timeout_s)
 
 
 def main() -> None:

@@ -8,12 +8,14 @@
 """
 
 import contextlib
+import hashlib
 import json
 import re
 import sys
 import tempfile
 import time
 import unittest
+import urllib.parse
 from pathlib import Path
 from unittest import mock
 
@@ -737,6 +739,187 @@ class TestExecTool(unittest.TestCase):
                 mock.patch.object(g, "ws_exec", return_value="ok") as we:
             g.exec("sleep 999", timeout_s=9999)
         self.assertEqual(we.call_args.args[3], 120)
+
+
+# ---------------- _http raw multipart ----------------
+
+class TestHttpRawBody(unittest.TestCase):
+    def test_raw_body_content_type_and_timeout(self):
+        captured = {}
+
+        class Resp:
+            headers = FakeHeaders(["goploy_token=t2; Path=/"])
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return b'{"code":0,"message":"","data":null}'
+
+        def fake_urlopen(req, timeout=15):
+            captured.update(req=req, timeout=timeout)
+            return Resp()
+
+        with mock.patch.object(g, "load_config",
+                               return_value={"host": "http://h", "account": "a", "password": "p"}), \
+                mock.patch.object(g.urllib.request, "urlopen", side_effect=fake_urlopen):
+            code, msg, data, tok = g._http(
+                "/server/uploadFile?G-N-ID=11&id=14&filePath=%2Ftmp", "POST",
+                token="t1", namespace_id=11, raw_body=b"--b--",
+                content_type="multipart/form-data; boundary=b", timeout=42)
+        req = captured["req"]
+        self.assertEqual((code, tok), (0, "t2"))
+        self.assertEqual(req.data, b"--b--")
+        self.assertEqual(req.get_header("Content-type"), "multipart/form-data; boundary=b")
+        self.assertEqual(req.get_header("G-n-id"), "11")
+        self.assertEqual(req.get_header("Cookie"), "goploy_token=t1")
+        self.assertEqual(captured["timeout"], 42)
+
+
+# ---------------- upload_file ----------------
+
+class TestUploadFile(unittest.TestCase):
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.addCleanup(self._td.cleanup)
+        self.path = Path(self._td.name) / "敏感词.tar.gz"
+        self.content = b"fake-tar-bytes\x00\x01"
+        self.path.write_bytes(self.content)
+
+    def _run(self, **kwargs):
+        captured = {}
+
+        def fake_http(path, method="GET", body=None, token="", namespace_id=0,
+                      raw_body=None, content_type="", timeout=15):
+            captured.update(path=path, method=method, token=token,
+                            namespace_id=namespace_id, raw_body=raw_body,
+                            content_type=content_type, timeout=timeout)
+            return 0, "", None, "new-token"
+
+        saved = {}
+        with mock.patch.object(g, "pick_namespace", return_value=kwargs.pop("ns", 11)), \
+                mock.patch.object(g, "api_call",
+                                  return_value={"list": [{"id": 9, "name": "web-1"},
+                                                         {"id": 10, "name": "db"}]}), \
+                mock.patch.object(g, "load_state", return_value={"token": "old-token"}), \
+                mock.patch.object(g, "save_state", side_effect=lambda **kw: saved.update(kw)), \
+                mock.patch.object(g, "_http", side_effect=fake_http):
+            out = g.upload_file(str(self.path), **kwargs)
+        return out, captured, saved
+
+    def test_upload_paths_multipart_and_response(self):
+        out, cap, saved = self._run(remote_dir="/tmp/linuxea/", server_name="DB")
+        self.assertEqual(out["serverId"], 10)
+        self.assertEqual(out["namespaceId"], 11)
+        self.assertEqual(out["remoteDir"], "/tmp/linuxea")
+        self.assertEqual(out["remotePath"], "/tmp/linuxea/敏感词.tar.gz")
+        self.assertEqual(out["size"], len(self.content))
+        self.assertEqual(out["md5"], hashlib.md5(self.content).hexdigest())
+        self.assertTrue(out["uploaded"])
+        self.assertEqual(cap["method"], "POST")
+        self.assertEqual(cap["token"], "old-token")
+        self.assertEqual(cap["namespace_id"], 11)
+        self.assertEqual(cap["timeout"], 60)
+        self.assertEqual(saved, {"token": "new-token"})
+        u = urllib.parse.urlsplit(cap["path"])
+        self.assertEqual(u.path, "/server/uploadFile")
+        q = urllib.parse.parse_qs(u.query)
+        self.assertEqual(q["G-N-ID"], ["11"])
+        self.assertEqual(q["id"], ["10"])
+        self.assertEqual(q["filePath"], ["/tmp/linuxea"])
+        self.assertTrue(cap["content_type"].startswith("multipart/form-data; boundary="))
+        boundary = cap["content_type"].split("boundary=", 1)[1]
+        body = cap["raw_body"]
+        self.assertTrue(body.startswith(f"--{boundary}\r\n".encode()))
+        self.assertIn('name="file"; filename="敏感词.tar.gz"'.encode(), body)
+        self.assertIn(self.content, body)
+        self.assertTrue(body.endswith(f"\r\n--{boundary}--\r\n".encode()))
+
+    def test_custom_filename_root_dir_and_timeout_clamp(self):
+        out, cap, _ = self._run(remote_dir="/", server_id=9, filename="x.bin", timeout_s=9999)
+        self.assertEqual(out["remotePath"], "/x.bin")
+        self.assertEqual(cap["timeout"], 120)
+        self.assertIn(b'filename="x.bin"', cap["raw_body"])
+
+    def test_multi_namespace_need_select(self):
+        with mock.patch.object(g, "pick_namespace", return_value=None), \
+                mock.patch.object(g, "get_namespaces", return_value=[{"namespaceId": 1}, {"namespaceId": 2}]), \
+                mock.patch.object(g, "_http") as http:
+            out = g.upload_file(str(self.path), "/tmp")
+        http.assert_not_called()
+        self.assertTrue(out["needSelect"])
+        self.assertEqual(out["type"], "namespace")
+
+    def test_multi_server_need_select(self):
+        with mock.patch.object(g, "pick_namespace", return_value=11), \
+                mock.patch.object(g, "api_call",
+                                  return_value={"list": [{"id": 9, "name": "a"}, {"id": 10, "name": "b"}]}), \
+                mock.patch.object(g, "_http") as http:
+            out = g.upload_file(str(self.path), "/tmp")
+        http.assert_not_called()
+        self.assertTrue(out["needSelect"])
+        self.assertEqual(out["type"], "server")
+        self.assertEqual(len(out["servers"]), 2)
+
+    def test_missing_local_file_raises_before_api(self):
+        with mock.patch.object(g, "pick_namespace") as pn:
+            with self.assertRaises(g.GoployError) as cm:
+                g.upload_file(str(Path(self._td.name) / "nope.txt"), "/tmp")
+        pn.assert_not_called()
+        self.assertIn("不存在", str(cm.exception))
+
+    def test_relative_remote_dir_and_bad_filename_raise(self):
+        with self.assertRaises(g.GoployError) as cm:
+            g.upload_file(str(self.path), "tmp")
+        self.assertIn("绝对路径", str(cm.exception))
+        with self.assertRaises(g.GoployError) as cm:
+            g.upload_file(str(self.path), "/tmp", filename="../evil")
+        self.assertIn("filename", str(cm.exception))
+
+    def test_login_expired_relogin_once(self):
+        tokens = []
+
+        def fake_http(path, method="GET", body=None, token="", namespace_id=0,
+                      raw_body=None, content_type="", timeout=15):
+            tokens.append(token)
+            if len(tokens) == 1:
+                return g.LOGIN_EXPIRED, "expired", None, ""
+            return 0, "", None, ""
+
+        with mock.patch.object(g, "pick_namespace", return_value=11), \
+                mock.patch.object(g, "load_state", return_value={"token": "old"}), \
+                mock.patch.object(g, "login", return_value={"token": "new"}) as login, \
+                mock.patch.object(g, "save_state"), \
+                mock.patch.object(g, "_http", side_effect=fake_http):
+            out = g.upload_file(str(self.path), "/tmp", server_id=9)
+        self.assertTrue(out["uploaded"])
+        login.assert_called_once()
+        self.assertEqual(tokens, ["old", "new"])
+
+    def test_login_expired_second_failure_raises(self):
+        with mock.patch.object(g, "pick_namespace", return_value=11), \
+                mock.patch.object(g, "load_state", return_value={"token": "old"}), \
+                mock.patch.object(g, "login", return_value={"token": "new"}) as login, \
+                mock.patch.object(g, "save_state"), \
+                mock.patch.object(g, "_http",
+                                  return_value=(g.LOGIN_EXPIRED, "expired", None, "")):
+            with self.assertRaises(g.GoployError):
+                g.upload_file(str(self.path), "/tmp", server_id=9)
+        login.assert_called_once()
+
+    def test_error_code_raises(self):
+        with mock.patch.object(g, "pick_namespace", return_value=11), \
+                mock.patch.object(g, "load_state", return_value={"token": "old"}), \
+                mock.patch.object(g, "save_state"), \
+                mock.patch.object(g, "_http", return_value=(1, "目录不存在", None, "")), \
+                mock.patch.object(g, "login") as login:
+            with self.assertRaises(g.GoployError) as cm:
+                g.upload_file(str(self.path), "/tmp", server_id=9)
+        login.assert_not_called()
+        self.assertIn("目录不存在", str(cm.exception))
 
 
 # ---------------- ws_exec ----------------
